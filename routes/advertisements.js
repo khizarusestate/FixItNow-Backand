@@ -3,6 +3,7 @@ import multer from 'multer';
 import timeout from 'connect-timeout';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import { requireWorker, requireCustomer, requireAdmin, optionalAuth } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
 import { validateFile, generateSecureFilename } from '../utils/fileValidation.js';
@@ -12,6 +13,35 @@ import Advertisement from '../models/Advertisement.js';
 
 const router = Router();
 const advertisementUploadTimeout = timeout('15m');
+const MAX_VIDEO_DURATION_SECONDS = 30;
+
+const getVideoDurationSeconds = (filePath) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(process.env.FFPROBE_PATH || 'ffprobe', [
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      filePath,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.on('error', (error) => {
+      reject(new Error(error.code === 'ENOENT'
+        ? 'Video validation is unavailable on the server. Please install FFprobe.'
+        : 'Could not validate video duration.'));
+    });
+    child.on('close', (code) => {
+      const seconds = Number(stdout.trim());
+      if (code !== 0 || !Number.isFinite(seconds) || seconds <= 0) {
+        reject(new Error(stderr.trim() || 'Could not read video duration. Please upload a valid video.'));
+        return;
+      }
+      resolve(seconds);
+    });
+  });
 
 const DURATION_PRICING = Object.freeze({
   '24 hours': { price: 200, ms: 24 * 60 * 60 * 1000 },
@@ -218,6 +248,11 @@ router.post(
       let adFileUrls;
 
       if (adType === 'video') {
+        const videoDurationSeconds = await getVideoDurationSeconds(adFiles[0].path);
+        if (videoDurationSeconds > MAX_VIDEO_DURATION_SECONDS) {
+          throw new Error('Video must be 30 seconds or shorter. Please select a shorter video.');
+        }
+
         const convertedFile = adFiles[0];
         const convertedFilename = buildConvertedVideoFilename(
           convertedFile.originalname,
