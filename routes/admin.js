@@ -785,30 +785,12 @@ router.patch(
   }),
 );
 
-// Build a conservative cleanup filter: only old terminal bookings with settled/no
-// financial records are eligible. Active jobs, claims, receipts and unpaid amounts stay untouched.
+// Build the age filter for permanent booking cleanup.
 const buildBookingCleanupQuery = (days) => {
   const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
   return {
     isDeleted: false,
     createdAt: { $lte: cutoff },
-    status: { $in: ['completed', 'rejected', 'cancelled'] },
-    $or: [
-      {
-        'paymentDetails.totalAmount': { $lte: 0 },
-        'paymentDetails.serviceFee': { $lte: 0 },
-        'paymentDetails.commissionAmount': { $lte: 0 },
-        'paymentDetails.paymentReceipt': { $in: ['', null] },
-        'paymentDetails.commissionReceipt': { $in: ['', null] },
-      },
-      {
-        'paymentDetails.paymentReceived': true,
-        $or: [
-          { 'paymentDetails.commissionAmount': { $lte: 0 } },
-          { 'paymentDetails.commissionVerifiedAt': { $ne: null } },
-        ],
-      },
-    ],
   };
 };
 
@@ -825,23 +807,7 @@ router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, 
   }
 
   const query = buildBookingCleanupQuery(days);
-  const oldBookingsQuery = {
-    isDeleted: false,
-    createdAt: { $lte: query.createdAt.$lte },
-  };
-  const terminalBookingsQuery = {
-    ...oldBookingsQuery,
-    status: { $in: ['completed', 'rejected', 'cancelled'] },
-  };
-
-  const [oldTotal, oldByStatus, terminalCount, eligibleTotal, eligibleByStatus] = await Promise.all([
-    Booking.countDocuments(oldBookingsQuery),
-    Booking.aggregate([
-      { $match: oldBookingsQuery },
-      { $group: { _id: '$status', count: { $sum: 1 } } },
-      { $sort: { _id: 1 } },
-    ]),
-    Booking.countDocuments(terminalBookingsQuery),
+  const [total, byStatus] = await Promise.all([
     Booking.countDocuments(query),
     Booking.aggregate([
       { $match: query },
@@ -855,13 +821,8 @@ router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, 
     data: {
       days,
       cutoff: query.createdAt.$lte,
-      oldTotal,
-      oldByStatus: Object.fromEntries(oldByStatus.map((item) => [item._id, item.count])),
-      terminalCount,
-      eligibleTotal,
-      excludedTerminalCount: Math.max(0, terminalCount - eligibleTotal),
-      total: eligibleTotal,
-      byStatus: Object.fromEntries(eligibleByStatus.map((item) => [item._id, item.count])),
+      total,
+      byStatus: Object.fromEntries(byStatus.map((item) => [item._id || 'unknown', item.count])),
     },
   });
 }));
@@ -870,32 +831,27 @@ router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, 
 router.delete('/bookings/cleanup', requireAdmin, asyncHandler(async (req, res) => {
   const days = validateBookingCleanupDays(req.body?.days);
   if (!days) {
-    return res.status(400).json({ success: false, message: 'Choose a valid cleanup age: 7, 15, 30, 60 or 90 days.' });
+    return res.status(400).json({ success: false, message: 'Choose a valid cleanup age: 7, 15, 30, 60, 90, 120, 150 or 180 days.' });
   }
 
   const query = buildBookingCleanupQuery(days);
-  const deletedAt = new Date();
-  const result = await Booking.updateMany(query, {
-    $set: { isDeleted: true, deletedAt },
-  });
+  const result = await Booking.deleteMany(query);
 
-  if (result.modifiedCount > 0) {
-    await logAudit(req, 'booking_bulk_soft_delete', 'booking', null, {
+  if (result.deletedCount > 0) {
+    await logAudit(req, 'booking_bulk_permanent_delete', 'booking', null, {
       ageDays: days,
-      deletedCount: result.modifiedCount,
-      deletedAt,
-      eligibleStatuses: ['completed', 'rejected', 'cancelled'],
-      deletionType: 'soft',
+      deletedCount: result.deletedCount,
+      deletionType: 'permanent',
     });
     emitRefresh('bookings');
     cacheDelByPrefix('fixitnow:admin:summary').catch(() => {});
-    emitNotification('bookings', 'deleted', `${result.modifiedCount} old bookings archived by admin.`);
+    emitNotification('bookings', 'deleted', `${result.deletedCount} old bookings permanently deleted by admin.`);
   }
 
   return res.json({
     success: true,
-    message: `${result.modifiedCount} eligible old booking(s) archived.`,
-    data: { days, deletedCount: result.modifiedCount },
+    message: `${result.deletedCount} old booking(s) permanently deleted.`,
+    data: { days, deletedCount: result.deletedCount },
   });
 }));
 
