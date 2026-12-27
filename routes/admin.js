@@ -825,7 +825,23 @@ router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, 
   }
 
   const query = buildBookingCleanupQuery(days);
-  const [total, byStatus] = await Promise.all([
+  const oldBookingsQuery = {
+    isDeleted: false,
+    createdAt: { $lte: query.createdAt.$lte },
+  };
+  const terminalBookingsQuery = {
+    ...oldBookingsQuery,
+    status: { $in: ['completed', 'rejected', 'cancelled'] },
+  };
+
+  const [oldTotal, oldByStatus, terminalCount, eligibleTotal, eligibleByStatus] = await Promise.all([
+    Booking.countDocuments(oldBookingsQuery),
+    Booking.aggregate([
+      { $match: oldBookingsQuery },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+    ]),
+    Booking.countDocuments(terminalBookingsQuery),
     Booking.countDocuments(query),
     Booking.aggregate([
       { $match: query },
@@ -839,8 +855,13 @@ router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, 
     data: {
       days,
       cutoff: query.createdAt.$lte,
-      total,
-      byStatus: Object.fromEntries(byStatus.map((item) => [item._id, item.count])),
+      oldTotal,
+      oldByStatus: Object.fromEntries(oldByStatus.map((item) => [item._id, item.count])),
+      terminalCount,
+      eligibleTotal,
+      excludedTerminalCount: Math.max(0, terminalCount - eligibleTotal),
+      total: eligibleTotal,
+      byStatus: Object.fromEntries(eligibleByStatus.map((item) => [item._id, item.count])),
     },
   });
 }));
