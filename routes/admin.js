@@ -814,14 +814,14 @@ const buildBookingCleanupQuery = (days) => {
 
 const validateBookingCleanupDays = (value) => {
   const days = Number(value);
-  return Number.isInteger(days) && [7, 15, 30, 60, 90].includes(days) ? days : null;
+  return Number.isInteger(days) && [7, 15, 30, 60, 90, 120, 150, 180].includes(days) ? days : null;
 };
 
 // ─── POST /api/admin/bookings/cleanup/preview ──────────────────────────────────
 router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, res) => {
   const days = validateBookingCleanupDays(req.body?.days);
   if (!days) {
-    return res.status(400).json({ success: false, message: 'Choose a valid cleanup age: 7, 15, 30, 60 or 90 days.' });
+    return res.status(400).json({ success: false, message: 'Choose a valid cleanup age: 7, 15, 30, 60, 90, 120, 150 or 180 days.' });
   }
 
   const query = buildBookingCleanupQuery(days);
