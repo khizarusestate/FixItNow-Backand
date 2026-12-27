@@ -785,6 +785,99 @@ router.patch(
   }),
 );
 
+// Build a conservative cleanup filter: only old terminal bookings with settled/no
+// financial records are eligible. Active jobs, claims, receipts and unpaid amounts stay untouched.
+const buildBookingCleanupQuery = (days) => {
+  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  return {
+    isDeleted: false,
+    createdAt: { $lte: cutoff },
+    status: { $in: ['completed', 'rejected', 'cancelled'] },
+    $or: [
+      {
+        'paymentDetails.totalAmount': { $lte: 0 },
+        'paymentDetails.serviceFee': { $lte: 0 },
+        'paymentDetails.commissionAmount': { $lte: 0 },
+        'paymentDetails.paymentReceipt': { $in: ['', null] },
+        'paymentDetails.commissionReceipt': { $in: ['', null] },
+      },
+      {
+        'paymentDetails.paymentReceived': true,
+        $or: [
+          { 'paymentDetails.commissionAmount': { $lte: 0 } },
+          { 'paymentDetails.commissionVerifiedAt': { $ne: null } },
+        ],
+      },
+    ],
+  };
+};
+
+const validateBookingCleanupDays = (value) => {
+  const days = Number(value);
+  return Number.isInteger(days) && [7, 15, 30, 60, 90].includes(days) ? days : null;
+};
+
+// ─── POST /api/admin/bookings/cleanup/preview ──────────────────────────────────
+router.post('/bookings/cleanup/preview', requireAdmin, asyncHandler(async (req, res) => {
+  const days = validateBookingCleanupDays(req.body?.days);
+  if (!days) {
+    return res.status(400).json({ success: false, message: 'Choose a valid cleanup age: 7, 15, 30, 60 or 90 days.' });
+  }
+
+  const query = buildBookingCleanupQuery(days);
+  const [total, byStatus] = await Promise.all([
+    Booking.countDocuments(query),
+    Booking.aggregate([
+      { $match: query },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+    ]),
+  ]);
+
+  return res.json({
+    success: true,
+    data: {
+      days,
+      cutoff: query.createdAt.$lte,
+      total,
+      byStatus: Object.fromEntries(byStatus.map((item) => [item._id, item.count])),
+    },
+  });
+}));
+
+// ─── DELETE /api/admin/bookings/cleanup ────────────────────────────────────────
+router.delete('/bookings/cleanup', requireAdmin, asyncHandler(async (req, res) => {
+  const days = validateBookingCleanupDays(req.body?.days);
+  if (!days) {
+    return res.status(400).json({ success: false, message: 'Choose a valid cleanup age: 7, 15, 30, 60 or 90 days.' });
+  }
+
+  const query = buildBookingCleanupQuery(days);
+  const deletedAt = new Date();
+  const result = await Booking.updateMany(query, {
+    $set: { isDeleted: true, deletedAt },
+  });
+
+  if (result.modifiedCount > 0) {
+    await logAudit(req, 'booking_bulk_soft_delete', 'booking', null, {
+      ageDays: days,
+      deletedCount: result.modifiedCount,
+      deletedAt,
+      eligibleStatuses: ['completed', 'rejected', 'cancelled'],
+      deletionType: 'soft',
+    });
+    emitRefresh('bookings');
+    cacheDelByPrefix('fixitnow:admin:summary').catch(() => {});
+    emitNotification('bookings', 'deleted', `${result.modifiedCount} old bookings archived by admin.`);
+  }
+
+  return res.json({
+    success: true,
+    message: `${result.modifiedCount} eligible old booking(s) archived.`,
+    data: { days, deletedCount: result.modifiedCount },
+  });
+}));
+
 // ─── PATCH /api/admin/bookings/:id/status ─────────────────────────────────────
 router.patch('/bookings/:id/status', requireAdmin, asyncHandler(async (req, res) => {
   const { status } = req.body;
